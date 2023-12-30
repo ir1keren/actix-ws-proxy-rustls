@@ -71,6 +71,7 @@ impl<S> WriteHandler<ProtocolError> for WebsocketProxy<S> where
         });
         ctx.close(reason.clone());
         let _ = self.send.write(ws::Message::Close(reason)); // if we can't send an error message, so it goes
+
         self.send.close();
 
         actix::Running::Stop
