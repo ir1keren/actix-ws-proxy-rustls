@@ -1,51 +1,92 @@
-use std::error::Error;
-
 use actix::{
-    Actor, Addr, AsyncContext, Handler, Message,
-    StreamHandler, WrapFuture,
+    io::{SinkWrite, WriteHandler},
+    Actor, AsyncContext, Message, StreamHandler,
 };
-use actix_web_actors::ws::{self, CloseReason};
-use awc::error::WsClientError;
+use actix_codec::Framed;
+use actix_web::{error::PayloadError, HttpRequest, HttpResponse};
+use actix_web_actors::ws::{self, handshake, ProtocolError, WebsocketContext};
+use awc::{ws::Codec, BoxedSocket};
+use bytes::Bytes;
 use futures::{
-    future::{select, FusedFuture},
-    SinkExt, Stream, StreamExt, channel::mpsc,
+    stream::{SplitSink, SplitStream},
+    Sink, Stream, StreamExt,
 };
 
-pub struct WebsocketProxy {
-    target: String,
-    chan: Option<mpsc::Sender<ws::Message>>,
-}
+// async fn sig<E>(stream: Payload, target: String) -> impl Stream<Item = Result<Bytes, E>> + 'static
+// where
+//     E: Into<Box<dyn Error>> + 'static,
+// {
+//     let (_, mut conn) = awc::Client::new()
+//         .ws(target)
+//         .connect()
+//         .await
+//         .expect("failed to connect");
 
-async fn handle_messages<S>(addr: Addr<WebsocketProxy>, mut incoming: mpsc::Receiver<ws::Message>, target: String)
+//     let (snd, rcv) = tokio::io::duplex(1024);
+
+//     let stream = tokio_util::io::StreamReader::new(
+//         stream.map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e)),
+//     );
+
+//     let dup = tokio_duplex::Duplex::new(stream, snd);
+
+//     let framed = Framed::new(dup, Codec::new());
+
+//     rcv
+// }
+
+pub struct WebsocketProxy<S>
 where
-    S: Stream<Item = ws::Message> + FusedFuture + Unpin,
+    S: Unpin + Sink<ws::Message>,
 {
-    let (_, mut conn) = awc::Client::new().ws(target).connect().await.unwrap();
-
-    loop {
-        match select(conn.next(), incoming.next()).await {
-            futures::future::Either::Left((msg, _)) => addr.do_send(UpstreamMessage(msg)),
-            futures::future::Either::Right((Some(msg), _)) => {
-                conn.send(msg).await.expect("error!");
-            }
-            _ => (),
-        }
-    }
+    send: SinkWrite<ws::Message, S>,
 }
 
-#[derive(Message, Debug)]
-#[rtype(result = "()")]
-struct UpstreamMessage(Option<Result<ws::Frame, ws::ProtocolError>>);
+pub async fn start<T>(
+    req: &HttpRequest,
+    target: String,
+    stream: T,
+) -> Result<HttpResponse, actix_web::Error>
+where
+    T: Stream<Item = Result<Bytes, PayloadError>> + 'static,
+{
+    let (_, conn) = awc::Client::new()
+        .ws(target)
+        .connect()
+        .await
+        .expect("couldn't connect");
 
-impl Handler<UpstreamMessage> for WebsocketProxy {
-    type Result = ();
+    let (send, recv) = conn.split();
 
-    fn handle(&mut self, msg: UpstreamMessage, ctx: &mut Self::Context) -> Self::Result {
-        let frame = match msg.0 {
-            Some(Ok(frame)) => frame,
-            v => panic!("{:?}", v),
-        };
+    let out = WebsocketContext::with_factory(stream, |ctx| {
+        ctx.add_stream(recv);
+        WebsocketProxy::<SplitSink<Framed<BoxedSocket, Codec>, ws::Message>> {
+            send: SinkWrite::new(send, ctx),
+        }
+    });
 
+    let mut res = handshake(req)?;
+    Ok(res.streaming(out))
+}
+
+impl<S> WriteHandler<ProtocolError> for WebsocketProxy<S> where
+    S: Unpin + 'static + Sink<ws::Message>
+{
+}
+
+impl<S> Actor for WebsocketProxy<S>
+where
+    S: Unpin + 'static + Sink<ws::Message>,
+{
+    type Context = WebsocketContext<Self>;
+}
+
+impl<S> StreamHandler<Result<ws::Frame, ProtocolError>> for WebsocketProxy<S>
+where
+    S: Unpin + Sink<ws::Message> + 'static,
+{
+    fn handle(&mut self, item: Result<ws::Frame, ProtocolError>, ctx: &mut Self::Context) {
+        let frame = item.expect("unexpected protocol error");
         let msg = match frame {
             ws::Frame::Text(t) => ws::Message::Text(t.try_into().unwrap()),
             ws::Frame::Binary(b) => ws::Message::Binary(b),
@@ -59,48 +100,91 @@ impl Handler<UpstreamMessage> for WebsocketProxy {
     }
 }
 
-impl WebsocketProxy {
-    pub async fn new(target: String) -> Result<Self, WsClientError> {
-        Ok(Self { target, chan: None})
-    }
-
-    fn on_error<T>(&mut self, t: T, _ctx: &mut <WebsocketProxy as Actor>::Context)
-    where
-        T: Error,
-    {
-        let cr = CloseReason {
-            code: ws::CloseCode::Error,
-            description: Some(t.to_string()),
-        };
-
-        // let writer = FramedWrite::new(self.conn, self.conn.codec_ref(), ctx);
-
-        // ctx.spawn(fut.into_actor(self));
-        // ctx.close(Some(cr));
-    }
-}
-
-impl Actor for WebsocketProxy {
-    type Context = ws::WebsocketContext<Self>;
-
-    fn started(&mut self, ctx: &mut Self::Context) {}
-}
-
-impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WebsocketProxy {
-    fn handle(&mut self, item: Result<ws::Message, ws::ProtocolError>, ctx: &mut Self::Context) {
-        match item {
-            Err(msg) => self.on_error(msg, ctx),
-            Ok(msg) => {
-                self.chan.map(|mut c| c.send(msg));
-            }
+impl<S> StreamHandler<Result<ws::Message, ProtocolError>> for WebsocketProxy<S>
+where
+    S: Unpin + Sink<ws::Message> + 'static,
+{
+    fn handle(&mut self, item: Result<ws::Message, ProtocolError>, _ctx: &mut Self::Context) {
+        if let Ok(msg) = item {
+            self.send.write(msg).expect("failed to send");
         }
     }
 }
 
+// async fn dial<S, C, E>(target: String, mut stream: Payload) -> Result<S, WsClientError>
+// where
+//     S: Stream<Item = Result<Bytes, E>> + Unpin,
+//     C: Sink<ws::Message>,
+//     E: Into<Box<dyn Error>> + 'static
+// {
+//     let (_, mut conn) = awc::Client::new().ws(target).connect().await?;
+
+//     let framed = Framed::new(io, codec)
+
+//     actix::spawn(inc.forward(conn));
+//     conn
+// }
+
+// impl Handler<UpstreamMessage> for WebsocketProxy {
+//     type Result = ();
+
+//     fn handle(&mut self, msg: UpstreamMessage, ctx: &mut Self::Context) -> Self::Result {
+//         let frame = match msg.0 {
+//             Some(Ok(frame)) => frame,
+//             v => panic!("{:?}", v),
+//         };
+
+//         let msg = match frame {
+//             ws::Frame::Text(t) => ws::Message::Text(t.try_into().unwrap()),
+//             ws::Frame::Binary(b) => ws::Message::Binary(b),
+//             ws::Frame::Continuation(c) => ws::Message::Continuation(c),
+//             ws::Frame::Ping(p) => ws::Message::Ping(p),
+//             ws::Frame::Pong(p) => ws::Message::Pong(p),
+//             ws::Frame::Close(r) => ws::Message::Close(r),
+//         };
+
+//         ctx.write_raw(msg)
+//     }
+// }
+
+// fn on_error<T>(&mut self, t: T, _ctx: &mut <WebsocketProxy as Actor>::Context)
+// where
+//     T: Error,
+// {
+//     let cr = CloseReason {
+//         code: ws::CloseCode::Error,
+//         description: Some(t.to_string()),
+//     };
+
+//     // let writer = FramedWrite::new(self.conn, self.conn.codec_ref(), ctx);
+
+//     // ctx.spawn(fut.into_actor(self));
+//     // ctx.close(Some(cr));
+// }
+// impl Actor for WebsocketProxy {
+//     type Context = ws::WebsocketContext<Self>;
+
+//     fn started(&mut self, ctx: &mut Self::Context) {}
+// }
+
+// impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WebsocketProxy {
+//     fn handle(&mut self, item: Result<ws::Message, ws::ProtocolError>, ctx: &mut Self::Context) {
+//         match item {
+//             Err(msg) => todo!(), // self.on_error(msg, ctx),
+//             Ok(msg) => {
+//                 todo!()
+//                 // self.chan.map(|mut c| c.send(msg));
+//             }
+//         }
+//     }
+// }
+
 #[cfg(test)]
 mod tests {
     use actix::{Actor, StreamHandler};
-    use actix_web::{dev::Server, get, web, App, Error, HttpRequest, HttpResponse, HttpServer};
+    use actix_web::{
+        get, web::{self, Path}, App, Error, HttpRequest, HttpResponse, HttpServer,
+    };
     use actix_web_actors::ws;
     use futures::{SinkExt, StreamExt};
 
@@ -127,24 +211,35 @@ mod tests {
         }
     }
 
+    #[get("/proxy/{port}")]
+    async fn proxy(req: HttpRequest, stream: web::Payload, port: Path<u16>) -> Result<HttpResponse, Error> {
+        crate::start(&req, format!("ws://127.0.0.1:{}", port), stream).await
+    }
+
     #[get("/")]
     async fn index(req: HttpRequest, stream: web::Payload) -> Result<HttpResponse, Error> {
         ws::start(TestActor, &req, stream)
     }
 
-    fn get_server() -> (Server, u16) {
-        let port = portpicker::pick_unused_port().expect("No ports free");
-        let server = { HttpServer::new(move || App::new().service(index)) }
-            .bind(("0.0.0.0", port))
-            .expect("couldn't start server")
-            .run();
+    macro_rules! get_server {
+        ($factory:expr) => {
+            {
+                
+                let port = portpicker::pick_unused_port().expect("No ports free");
+                let server = HttpServer::new(|| App::new().service($factory))
+                    .bind(("0.0.0.0", port))
+                    .expect("couldn't start server")
+                    .run();
 
-        (server, port)
+                (server, port)
+            }
+
+        };
     }
 
     #[actix::test]
     async fn it_works() {
-        let (srv, port) = get_server();
+        let (srv, port) = get_server!(index);
         actix::spawn(srv);
 
         let client = awc::Client::new();
@@ -176,5 +271,30 @@ mod tests {
 
         let resp = conn.next().await.unwrap().unwrap();
         assert_eq!(resp, ws::Frame::Pong(bytes.clone()));
+    }
+
+    #[actix::test]
+    async fn with_proxy() {
+        let (srv, port) = get_server!(index);
+        actix::spawn(srv);
+        let (proxysrv, proxyport) = get_server!(proxy);
+        actix::spawn(proxysrv);
+
+        let client = awc::Client::new();
+        let (_resp, mut conn) = client
+            .ws(format!("ws://localhost:{}/proxy/{}", proxyport, port))
+            .connect()
+            .await
+            .unwrap();
+
+        conn.send(ws::Message::Text("echo.into".into()).into())
+            .await
+            .unwrap();
+
+        let resp = conn.next().await.unwrap().unwrap();
+        assert_eq!(resp, ws::Frame::Text("echo.into".into()));
+
+
+
     }
 }
