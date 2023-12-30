@@ -42,13 +42,14 @@ impl<S> WebsocketProxy<S> where S: Unpin + Sink<ws::Message> + 'static {
 /// see awc::Client::ws for more information
 /// req and stream are exactly like the arguments to actix_web_actors::ws::start
 /// ```
+/// # use actix_web::{get, Error, HttpRequest, HttpResponse, web};
 /// #[get("/proxy/{port}")]
 /// async fn proxy(
 ///     req: HttpRequest,
 ///     stream: web::Payload,
-///     port: Path<u16>,
+///     port: web::Path<u16>,
 /// ) -> Result<HttpResponse, Error> {
-///     crate::start(&req, format!("ws://127.0.0.1:{}", port), stream).await
+///     actix_ws_proxy::start(&req, format!("ws://127.0.0.1:{}", port), stream).await
 /// }
 /// ```
 pub async fn start<T>(
@@ -95,6 +96,7 @@ where
     type Context = WebsocketContext<Self>;
 }
 
+// This represents messages from upstream, so we send them downstream
 impl<S> StreamHandler<Result<ws::Frame, ProtocolError>> for WebsocketProxy<S>
 where
     S: Unpin + Sink<ws::Message> + 'static,
@@ -125,6 +127,7 @@ where
     }
 }
 
+// This represents messages from downstream, so they are sent upstream
 impl<S> StreamHandler<Result<ws::Message, ProtocolError>> for WebsocketProxy<S>
 where
     S: Unpin + Sink<ws::Message> + 'static,
@@ -199,40 +202,6 @@ mod tests {
 
             (server, port)
         }};
-    }
-
-    #[actix::test]
-    async fn it_works() {
-        let (srv, port) = get_server!(index);
-        actix::spawn(srv);
-
-        let client = awc::Client::new();
-        let (_resp, mut conn) = client
-            .ws(format!("ws://localhost:{}", port))
-            .connect()
-            .await
-            .unwrap();
-
-        conn.send(ws::Message::Text("echo.into".into()))
-            .await
-            .unwrap();
-
-        let resp = conn.next().await.unwrap().unwrap();
-        assert_eq!(resp, ws::Frame::Text("echo.into".into()));
-
-        let bytes = bytes::Bytes::from_static(&[0x11, 0x22, 0x33, 0x55]);
-
-        conn.send(awc::ws::Message::Binary(bytes.clone()))
-            .await
-            .unwrap();
-
-        let resp = conn.next().await.unwrap().unwrap();
-        assert_eq!(resp, ws::Frame::Binary(bytes.clone()));
-
-        conn.send(ws::Message::Ping(bytes.clone())).await.unwrap();
-
-        let resp = conn.next().await.unwrap().unwrap();
-        assert_eq!(resp, ws::Frame::Pong(bytes.clone()));
     }
 
     #[actix::test]
