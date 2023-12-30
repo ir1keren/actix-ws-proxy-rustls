@@ -1,40 +1,13 @@
 use actix::{
     io::{SinkWrite, WriteHandler},
-    Actor, AsyncContext, Message, StreamHandler,
+    Actor, AsyncContext, StreamHandler,
 };
-use actix_codec::Framed;
 use actix_web::{error::PayloadError, HttpRequest, HttpResponse};
 use actix_web_actors::ws::{self, handshake, ProtocolError, WebsocketContext};
-use awc::{ws::Codec, BoxedSocket};
 use bytes::Bytes;
-use futures::{
-    stream::{SplitSink, SplitStream},
-    Sink, Stream, StreamExt,
-};
+use futures::{Sink, Stream, StreamExt};
 
-// async fn sig<E>(stream: Payload, target: String) -> impl Stream<Item = Result<Bytes, E>> + 'static
-// where
-//     E: Into<Box<dyn Error>> + 'static,
-// {
-//     let (_, mut conn) = awc::Client::new()
-//         .ws(target)
-//         .connect()
-//         .await
-//         .expect("failed to connect");
-
-//     let (snd, rcv) = tokio::io::duplex(1024);
-
-//     let stream = tokio_util::io::StreamReader::new(
-//         stream.map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e)),
-//     );
-
-//     let dup = tokio_duplex::Duplex::new(stream, snd);
-
-//     let framed = Framed::new(dup, Codec::new());
-
-//     rcv
-// }
-
+/// WebsocketProxy proxies an incoming websocket connection to another websocket, connected via awc.
 pub struct WebsocketProxy<S>
 where
     S: Unpin + Sink<ws::Message>,
@@ -42,6 +15,21 @@ where
     send: SinkWrite<ws::Message, S>,
 }
 
+/// start a websocket proxy
+///
+/// `target` should be a URL of the form `ws://<host>` or `wss://<host>`
+/// see awc::Client::ws for more information
+/// req and stream are exactly like the arguments to actix_web_actors::ws::start
+/// ```
+/// #[get("/proxy/{port}")]
+/// async fn proxy(
+///     req: HttpRequest,
+///     stream: web::Payload,
+///     port: Path<u16>,
+/// ) -> Result<HttpResponse, Error> {
+///     crate::start(&req, format!("ws://127.0.0.1:{}", port), stream).await
+/// }
+/// ```
 pub async fn start<T>(
     req: &HttpRequest,
     target: String,
@@ -60,7 +48,7 @@ where
 
     let out = WebsocketContext::with_factory(stream, |ctx| {
         ctx.add_stream(recv);
-        WebsocketProxy::<SplitSink<Framed<BoxedSocket, Codec>, ws::Message>> {
+        WebsocketProxy {
             send: SinkWrite::new(send, ctx),
         }
     });
@@ -183,7 +171,9 @@ where
 mod tests {
     use actix::{Actor, StreamHandler};
     use actix_web::{
-        get, web::{self, Path}, App, Error, HttpRequest, HttpResponse, HttpServer,
+        get,
+        web::{self, Path},
+        App, Error, HttpRequest, HttpResponse, HttpServer,
     };
     use actix_web_actors::ws;
     use futures::{SinkExt, StreamExt};
@@ -212,7 +202,11 @@ mod tests {
     }
 
     #[get("/proxy/{port}")]
-    async fn proxy(req: HttpRequest, stream: web::Payload, port: Path<u16>) -> Result<HttpResponse, Error> {
+    async fn proxy(
+        req: HttpRequest,
+        stream: web::Payload,
+        port: Path<u16>,
+    ) -> Result<HttpResponse, Error> {
         crate::start(&req, format!("ws://127.0.0.1:{}", port), stream).await
     }
 
@@ -222,19 +216,15 @@ mod tests {
     }
 
     macro_rules! get_server {
-        ($factory:expr) => {
-            {
-                
-                let port = portpicker::pick_unused_port().expect("No ports free");
-                let server = HttpServer::new(|| App::new().service($factory))
-                    .bind(("0.0.0.0", port))
-                    .expect("couldn't start server")
-                    .run();
+        ($factory:expr) => {{
+            let port = portpicker::pick_unused_port().expect("No ports free");
+            let server = HttpServer::new(|| App::new().service($factory))
+                .bind(("0.0.0.0", port))
+                .expect("couldn't start server")
+                .run();
 
-                (server, port)
-            }
-
-        };
+            (server, port)
+        }};
     }
 
     #[actix::test]
@@ -294,7 +284,20 @@ mod tests {
         let resp = conn.next().await.unwrap().unwrap();
         assert_eq!(resp, ws::Frame::Text("echo.into".into()));
 
+        let bytes = bytes::Bytes::from_static(&[0x11, 0x22, 0x33, 0x55]);
 
+        conn.send(awc::ws::Message::Binary(bytes.clone()).into())
+            .await
+            .unwrap();
 
+        let resp = conn.next().await.unwrap().unwrap();
+        assert_eq!(resp, ws::Frame::Binary(bytes.clone()));
+
+        conn.send(ws::Message::Ping(bytes.clone()).into())
+            .await
+            .unwrap();
+
+        let resp = conn.next().await.unwrap().unwrap();
+        assert_eq!(resp, ws::Frame::Pong(bytes.clone()));
     }
 }
