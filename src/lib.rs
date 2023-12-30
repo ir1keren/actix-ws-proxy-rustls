@@ -2,8 +2,12 @@ use actix::{
     io::{SinkWrite, WriteHandler},
     Actor, AsyncContext, StreamHandler,
 };
-use actix_web::{error::PayloadError, HttpRequest, HttpResponse};
-use actix_web_actors::ws::{self, handshake, ProtocolError, WebsocketContext};
+use actix_web::{
+    error::{InternalError, PayloadError},
+    http::StatusCode,
+    HttpRequest, HttpResponse,
+};
+use actix_web_actors::ws::{self, handshake, ProtocolError, WebsocketContext, CloseReason};
 use bytes::Bytes;
 use futures::{Sink, Stream, StreamExt};
 
@@ -42,7 +46,7 @@ where
         .ws(target)
         .connect()
         .await
-        .expect("couldn't connect");
+        .map_err(|e| InternalError::new(e, StatusCode::BAD_GATEWAY))?;
 
     let (send, recv) = conn.split();
 
@@ -60,6 +64,17 @@ where
 impl<S> WriteHandler<ProtocolError> for WebsocketProxy<S> where
     S: Unpin + 'static + Sink<ws::Message>
 {
+    fn error(&mut self, err: ProtocolError, ctx: &mut Self::Context) -> actix::Running {
+        let reason = Some(CloseReason {
+            code: ws::CloseCode::Error,
+            description: Some(err.to_string())
+        });
+        ctx.close(reason.clone());
+        let _ = self.send.write(ws::Message::Close(reason)); // if we can't send an error message, so it goes
+        self.send.close();
+
+        actix::Running::Stop
+    }
 }
 
 impl<S> Actor for WebsocketProxy<S>
@@ -239,7 +254,7 @@ mod tests {
             .await
             .unwrap();
 
-        conn.send(ws::Message::Text("echo.into".into()).into())
+        conn.send(ws::Message::Text("echo.into".into()))
             .await
             .unwrap();
 
@@ -248,16 +263,14 @@ mod tests {
 
         let bytes = bytes::Bytes::from_static(&[0x11, 0x22, 0x33, 0x55]);
 
-        conn.send(awc::ws::Message::Binary(bytes.clone()).into())
+        conn.send(awc::ws::Message::Binary(bytes.clone()))
             .await
             .unwrap();
 
         let resp = conn.next().await.unwrap().unwrap();
         assert_eq!(resp, ws::Frame::Binary(bytes.clone()));
 
-        conn.send(ws::Message::Ping(bytes.clone()).into())
-            .await
-            .unwrap();
+        conn.send(ws::Message::Ping(bytes.clone())).await.unwrap();
 
         let resp = conn.next().await.unwrap().unwrap();
         assert_eq!(resp, ws::Frame::Pong(bytes.clone()));
@@ -277,7 +290,7 @@ mod tests {
             .await
             .unwrap();
 
-        conn.send(ws::Message::Text("echo.into".into()).into())
+        conn.send(ws::Message::Text("echo.into".into()))
             .await
             .unwrap();
 
@@ -286,16 +299,14 @@ mod tests {
 
         let bytes = bytes::Bytes::from_static(&[0x11, 0x22, 0x33, 0x55]);
 
-        conn.send(awc::ws::Message::Binary(bytes.clone()).into())
+        conn.send(awc::ws::Message::Binary(bytes.clone()))
             .await
             .unwrap();
 
         let resp = conn.next().await.unwrap().unwrap();
         assert_eq!(resp, ws::Frame::Binary(bytes.clone()));
 
-        conn.send(ws::Message::Ping(bytes.clone()).into())
-            .await
-            .unwrap();
+        conn.send(ws::Message::Ping(bytes.clone())).await.unwrap();
 
         let resp = conn.next().await.unwrap().unwrap();
         assert_eq!(resp, ws::Frame::Pong(bytes.clone()));
