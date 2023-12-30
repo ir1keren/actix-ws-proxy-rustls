@@ -1,6 +1,8 @@
+use std::error::Error;
+
 use actix::{
     io::{SinkWrite, WriteHandler},
-    Actor, AsyncContext, StreamHandler,
+    Actor, AsyncContext, StreamHandler, ActorContext,
 };
 use actix_web::{
     error::{InternalError, PayloadError},
@@ -17,6 +19,21 @@ where
     S: Unpin + Sink<ws::Message>,
 {
     send: SinkWrite<ws::Message, S>,
+}
+
+impl<S> WebsocketProxy<S> where S: Unpin + Sink<ws::Message> + 'static {
+    fn error<E>(&mut self, err: E, ctx: &mut <Self as Actor>::Context) where E: Error {
+        let reason = Some(CloseReason {
+            code: ws::CloseCode::Error,
+            description: Some(err.to_string())
+        });
+
+        ctx.close(reason.clone());
+        let _ = self.send.write(ws::Message::Close(reason)); // if we can't send an error message, so it goes
+        self.send.close();
+
+        ctx.stop();
+    }
 }
 
 /// start a websocket proxy
@@ -42,6 +59,8 @@ pub async fn start<T>(
 where
     T: Stream<Item = Result<Bytes, PayloadError>> + 'static,
 {
+    let mut res = handshake(req)?;
+
     let (_, conn) = awc::Client::new()
         .ws(target)
         .connect()
@@ -57,7 +76,6 @@ where
         }
     });
 
-    let mut res = handshake(req)?;
     Ok(res.streaming(out))
 }
 
@@ -65,15 +83,7 @@ impl<S> WriteHandler<ProtocolError> for WebsocketProxy<S> where
     S: Unpin + 'static + Sink<ws::Message>
 {
     fn error(&mut self, err: ProtocolError, ctx: &mut Self::Context) -> actix::Running {
-        let reason = Some(CloseReason {
-            code: ws::CloseCode::Error,
-            description: Some(err.to_string())
-        });
-        ctx.close(reason.clone());
-        let _ = self.send.write(ws::Message::Close(reason)); // if we can't send an error message, so it goes
-
-        self.send.close();
-
+        self.error(err, ctx);
         actix::Running::Stop
     }
 }
@@ -90,9 +100,20 @@ where
     S: Unpin + Sink<ws::Message> + 'static,
 {
     fn handle(&mut self, item: Result<ws::Frame, ProtocolError>, ctx: &mut Self::Context) {
-        let frame = item.expect("unexpected protocol error");
+        let frame = match item {
+            Ok(frame) => frame,
+            Err(err) => return self.error(err, ctx)
+        };
         let msg = match frame {
-            ws::Frame::Text(t) => ws::Message::Text(t.try_into().unwrap()),
+            ws::Frame::Text(t) => {
+                match t.try_into() {
+                    Ok(t) => ws::Message::Text(t),
+                    Err(e) => {
+                        self.error(e, ctx);
+                        return
+                    }
+                }
+            }
             ws::Frame::Binary(b) => ws::Message::Binary(b),
             ws::Frame::Continuation(c) => ws::Message::Continuation(c),
             ws::Frame::Ping(p) => ws::Message::Ping(p),
@@ -108,10 +129,15 @@ impl<S> StreamHandler<Result<ws::Message, ProtocolError>> for WebsocketProxy<S>
 where
     S: Unpin + Sink<ws::Message> + 'static,
 {
-    fn handle(&mut self, item: Result<ws::Message, ProtocolError>, _ctx: &mut Self::Context) {
-        if let Ok(msg) = item {
-            self.send.write(msg).expect("failed to send");
-        }
+    fn handle(&mut self, item: Result<ws::Message, ProtocolError>, ctx: &mut Self::Context) {
+
+        let msg = match item {
+            Ok(msg) => msg,
+            Err(err) => return self.error(err, ctx)
+        };
+
+        // if this fails we're probably shutting down
+        let _ = self.send.write(msg);
     }
 }
 
