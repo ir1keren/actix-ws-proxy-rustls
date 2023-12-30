@@ -2,14 +2,14 @@ use std::error::Error;
 
 use actix::{
     io::{SinkWrite, WriteHandler},
-    Actor, AsyncContext, StreamHandler, ActorContext,
+    Actor, ActorContext, AsyncContext, StreamHandler,
 };
 use actix_web::{
     error::{InternalError, PayloadError},
     http::StatusCode,
     HttpRequest, HttpResponse,
 };
-use actix_web_actors::ws::{self, handshake, ProtocolError, WebsocketContext, CloseReason};
+use actix_web_actors::ws::{self, handshake, CloseReason, ProtocolError, WebsocketContext};
 use bytes::Bytes;
 use futures::{Sink, Stream, StreamExt};
 
@@ -21,11 +21,17 @@ where
     send: SinkWrite<ws::Message, S>,
 }
 
-impl<S> WebsocketProxy<S> where S: Unpin + Sink<ws::Message> + 'static {
-    fn error<E>(&mut self, err: E, ctx: &mut <Self as Actor>::Context) where E: Error {
+impl<S> WebsocketProxy<S>
+where
+    S: Unpin + Sink<ws::Message> + 'static,
+{
+    fn error<E>(&mut self, err: E, ctx: &mut <Self as Actor>::Context)
+    where
+        E: Error,
+    {
         let reason = Some(CloseReason {
             code: ws::CloseCode::Error,
-            description: Some(err.to_string())
+            description: Some(err.to_string()),
         });
 
         ctx.close(reason.clone());
@@ -80,8 +86,9 @@ where
     Ok(res.streaming(out))
 }
 
-impl<S> WriteHandler<ProtocolError> for WebsocketProxy<S> where
-    S: Unpin + 'static + Sink<ws::Message>
+impl<S> WriteHandler<ProtocolError> for WebsocketProxy<S>
+where
+    S: Unpin + 'static + Sink<ws::Message>,
 {
     fn error(&mut self, err: ProtocolError, ctx: &mut Self::Context) -> actix::Running {
         self.error(err, ctx);
@@ -104,18 +111,16 @@ where
     fn handle(&mut self, item: Result<ws::Frame, ProtocolError>, ctx: &mut Self::Context) {
         let frame = match item {
             Ok(frame) => frame,
-            Err(err) => return self.error(err, ctx)
+            Err(err) => return self.error(err, ctx),
         };
         let msg = match frame {
-            ws::Frame::Text(t) => {
-                match t.try_into() {
-                    Ok(t) => ws::Message::Text(t),
-                    Err(e) => {
-                        self.error(e, ctx);
-                        return
-                    }
+            ws::Frame::Text(t) => match t.try_into() {
+                Ok(t) => ws::Message::Text(t),
+                Err(e) => {
+                    self.error(e, ctx);
+                    return;
                 }
-            }
+            },
             ws::Frame::Binary(b) => ws::Message::Binary(b),
             ws::Frame::Continuation(c) => ws::Message::Continuation(c),
             ws::Frame::Ping(p) => ws::Message::Ping(p),
@@ -133,10 +138,9 @@ where
     S: Unpin + Sink<ws::Message> + 'static,
 {
     fn handle(&mut self, item: Result<ws::Message, ProtocolError>, ctx: &mut Self::Context) {
-
         let msg = match item {
             Ok(msg) => msg,
-            Err(err) => return self.error(err, ctx)
+            Err(err) => return self.error(err, ctx),
         };
 
         // if this fails we're probably shutting down
