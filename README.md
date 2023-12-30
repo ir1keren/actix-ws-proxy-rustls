@@ -1,3 +1,7 @@
+[![builds.sr.ht status](https://builds.sr.ht/~liz/actix-ws-proxy.svg)](https://builds.sr.ht/~liz/actix-ws-proxy?)
+[![crates.io](https://img.shields.io/crates/v/actix-web?label=latest)](https://crates.io/crates/actix-ws-proxy)
+[![Documentation](https://docs.rs/actix-web/badge.svg)](https://docs.rs/actix-web/4.4.1)
+
 # actix-ws-proxy
 A companion to [actix-proxy] that handles websockets.
 
