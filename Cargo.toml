@@ -17,7 +17,7 @@ categories = ["web-programming::websocket"]
 actix = "0.13.1"
 actix-web = "4"
 actix-web-actors = "4"
-awc = { version = "3.2.0", features = ["openssl"] }
+awc = { version = "3.2.0", default-features = false, features = ["rustls-0_23", "cookies", "compress-gzip", "compress-brotli"] }
 futures = "0.3.30"
 bytes = "1.5.0"
 
